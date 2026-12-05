@@ -2,7 +2,7 @@
 
 /* ---------- Config ---------- */
 const STORAGE_KEY = 'paintracker.v1'; // keep: renaming this would hide existing data
-const APP_VERSION = 10; // keep in sync with VERSION in sw.js
+const APP_VERSION = 11; // keep in sync with VERSION in sw.js
 const SLOTS = [
   { id: 'morning', name: 'Morning', hint: 'after waking up', icon: '🌅' },
   { id: 'afternoon', name: 'Afternoon', hint: 'midday', icon: '☀️' },
@@ -19,6 +19,19 @@ const SYMPTOMS = [
   'Worse when lying down', 'Woke up due to sciatica pain', 'Poor sleep',
 ];
 const MED_COLOR = 'var(--med)';
+// How far down the leg the pain reaches (L5/S1 nerve root: buttock → back/side of thigh →
+// knee → calf/shin → ankle/heel → foot → toes). 0 = no leg pain. Lower = pain retreating.
+const REACH = [
+  { v: 0, short: 'None', name: 'No leg pain' },
+  { v: 1, short: 'Butt', name: 'Buttock' },
+  { v: 2, short: 'Thigh', name: 'Thigh' },
+  { v: 3, short: 'Knee', name: 'Knee' },
+  { v: 4, short: 'Calf', name: 'Calf / shin' },
+  { v: 5, short: 'Ankle', name: 'Ankle / heel' },
+  { v: 6, short: 'Foot', name: 'Foot' },
+  { v: 7, short: 'Toes', name: 'Toes' },
+];
+const LEGS = ['right', 'left'];
 
 /* ---------- Helpers ---------- */
 const $ = (sel, el = document) => el.querySelector(sel);
@@ -48,10 +61,11 @@ const dayName = (iso) => {
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 
 /* ---------- Storage ---------- */
-function emptyData() { return { version: 2, entries: {}, appointments: [], meds: [], exercises: [] }; }
+function emptyData() { return migrate({ version: 2, entries: {}, appointments: [], meds: [], exercises: [] }); }
 function migrate(d) {
   d.meds = Array.isArray(d.meds) ? d.meds : [];
   d.exercises = Array.isArray(d.exercises) ? d.exercises : [];
+  if (!Array.isArray(d.symptomList)) d.symptomList = [...SYMPTOMS]; // your own editable chip list
   d.version = 2;
   return d;
 }
@@ -90,7 +104,8 @@ function pruneEntry(date) {
   if (!e) return;
   for (const s of SLOTS) {
     const v = e[s.id];
-    if (v && AREAS.every((a) => v[a.id] == null) && !v.note) delete e[s.id];
+    if (v?.reach) { for (const l of LEGS) if (v.reach[l] == null) delete v.reach[l]; if (!Object.keys(v.reach).length) delete v.reach; }
+    if (v && AREAS.every((a) => v[a.id] == null) && !v.note && !v.reach) delete e[s.id];
   }
   if (e.meds && !e.meds.length) delete e.meds;
   if (e.exercises) {
@@ -99,7 +114,7 @@ function pruneEntry(date) {
   }
   if (e.symptoms && !e.symptoms.length) delete e.symptoms;
   if (e.walks && !e.walks.length) delete e.walks;
-  if (e.sleep && e.sleep.night == null && e.sleep.nap == null) delete e.sleep;
+  if (e.sleep && e.sleep.night == null && e.sleep.nap == null && e.sleep.wakes == null) delete e.sleep;
   for (const k of ['exNote', 'symptomNote']) if (k in e && !e[k]) delete e[k];
   const keys = Object.keys(e).filter((k) => k !== 'note');
   if (!e.note && !keys.length) delete data.entries[date];
@@ -117,6 +132,40 @@ function showView(name) {
 }
 $$('.tabs button').forEach((b) => b.addEventListener('click', () => showView(b.dataset.view)));
 
+/* ---------- 24-hour time fields ---------- */
+// Native time pickers follow the phone's 12/24h setting, so we use a plain
+// "hh:mm" text field: type 2305 or 23:05 or 8 and it becomes 23:05 / 08:00.
+function normTime(v) {
+  const s = String(v || '').trim();
+  if (!s) return '';
+  let h, m;
+  const parts = s.split(/[:.h ]/).filter(Boolean);
+  if (parts.length >= 2) { h = Number(parts[0]); m = Number(parts[1]); }
+  else {
+    const d = s.replace(/\D/g, '');
+    if (d.length <= 2) { h = Number(d); m = 0; } else { h = Number(d.slice(0, -2)); m = Number(d.slice(-2)); }
+  }
+  if (!(h >= 0 && h <= 23 && m >= 0 && m <= 59)) return null;
+  return `${pad(h)}:${pad(m)}`;
+}
+document.addEventListener('input', (e) => {
+  const el = e.target;
+  if (!el.classList?.contains('t24') || e.inputType?.startsWith('delete')) return;
+  const d = el.value.replace(/\D/g, '').slice(0, 4);
+  // auto-insert the colon once the hour is clear (e.g. "23" or "8" followed by 2 digits)
+  if (d.length === 3 && Number(d.slice(0, 2)) > 23) el.value = `0${d[0]}:${d.slice(1)}`;
+  else if (d.length >= 3) el.value = `${d.slice(0, 2)}:${d.slice(2)}`;
+  else el.value = d;
+}, true);
+// normalise before any other change handler sees the value
+document.addEventListener('change', (e) => {
+  const el = e.target;
+  if (!el.classList?.contains('t24')) return;
+  const t = normTime(el.value);
+  el.classList.toggle('bad', t === null);
+  if (t !== null) el.value = t;
+}, true);
+
 /* ---------- Log view ---------- */
 let currentDate = todayISO();
 const dateInput = $('#log-date');
@@ -133,6 +182,10 @@ function ensureOpenSlots() {
   const first = currentDate === todayISO() ? currentSlotId() : (SLOTS.find((s) => !slotComplete(currentDate, s.id)) || SLOTS[0]).id;
   openSlots = new Set([first]);
 }
+const reachRow = (a, r) => `<div class="reach" data-leg="${a.id}"><span class="reach-l">↓ reaches</span>
+  ${REACH.map((x) => `<button data-reach="${x.v}" class="${r === x.v ? 'sel' : ''}" style="${r === x.v ? `--rc:${reachColor(x.v)}` : ''}" aria-label="${a.name} pain reaches ${x.name}">${x.short}</button>`).join('')}</div>`;
+const reachColor = (v) => (v === 0 ? 'var(--good)' : `hsl(${45 - v * 6} 85% ${62 - v * 2}%)`);
+const reachShort = (sv) => LEGS.filter((l) => sv.reach?.[l] != null).map((l) => `${l === 'right' ? 'R' : 'L'}↓${REACH[sv.reach[l]].short}`).join(' ');
 const slotSummary = (sv) => AREAS.map((a) => `<span class="mini" style="--c:${a.color}">${({ right: 'R leg', left: 'L leg', back: 'Back' })[a.id]} <b>${sv[a.id] ?? '–'}</b></span>`).join('');
 
 function renderLog() {
@@ -165,7 +218,7 @@ function renderLog() {
       return `<div class="card slot collapsed ${done ? 'done' : ''}" data-slot="${s.id}">
         <button class="slot-toggle" data-toggle>
           <span class="st-name">${s.icon} ${s.name}</span>
-          ${logged ? `<span class="minis">${slotSummary(sv)}</span>` : '<span class="muted small">tap to log</span>'}
+          ${logged ? `<span class="minis">${slotSummary(sv)}${sv.reach ? `<span class="mini" style="--c:var(--accent2)">${reachShort(sv)}</span>` : ''}</span>` : '<span class="muted small">tap to log</span>'}
           <span class="st-check">${done ? '✓' : '›'}</span>
         </button></div>`;
     }
@@ -179,7 +232,7 @@ function renderLog() {
           <div class="area-name"><span><span class="dot" style="background:${a.color}"></span><b>${a.name}</b></span><span class="muted">${val == null ? 'not logged' : val + '/10'}</span></div>
           <div class="scale" data-area="${a.id}">
             ${Array.from({ length: 11 }, (_, n) => `<button data-v="${n}" class="${val === n ? 'sel' : ''}" style="${val === n ? `background:${painColor(n)}` : ''}" aria-label="${a.name} ${n} out of 10">${n}</button>`).join('')}
-          </div></div>`;
+          </div>${LEGS.includes(a.id) ? reachRow(a, sv.reach?.[a.id]) : ''}</div>`;
       }).join('')}
       <div class="slot-note"><textarea rows="1" placeholder="Note (optional)" data-note>${esc(sv.note || '')}</textarea></div>
     </div>`;
@@ -198,6 +251,7 @@ function renderLog() {
 const SLEEP = [
   { id: 'night', name: 'Night sleep', hint: 'the night before this day', step: 0.25, start: 7, max: 16 },
   { id: 'nap', name: 'Naps', hint: 'total during the day', step: 0.25, start: 0.5, max: 8 },
+  { id: 'wakes', name: 'Woke up', hint: 'times awake during the night', step: 1, start: 1, max: 20, count: true },
 ];
 const fmtHours = (h) => {
   if (h == null) return '–';
@@ -209,7 +263,7 @@ function renderSleepCard(entry) {
   $('#sleep-card').innerHTML = `<div class="slot-head"><h3>😴 Sleep</h3><span class="hint">${sl.night != null || sl.nap != null ? 'total ' + fmtHours((sl.night || 0) + (sl.nap || 0)) : ''}</span></div>
     ${SLEEP.map((k) => `<div class="sleep-row" data-sleep="${k.id}">
       <div class="info"><b>${k.name}</b><div class="muted">${k.hint}</div></div>
-      <div class="counter"><button data-d="-1" aria-label="Less ${k.name}">−</button><span>${sl[k.id] == null ? 'not set' : fmtHours(sl[k.id])}</span><button data-d="1" aria-label="More ${k.name}">+</button></div>
+      <div class="counter"><button data-d="-1" aria-label="Less ${k.name}">−</button><span>${sl[k.id] == null ? 'not set' : k.count ? `${sl[k.id]}×` : fmtHours(sl[k.id])}</span><button data-d="1" aria-label="More ${k.name}">+</button></div>
     </div>`).join('')}`;
 }
 $('#sleep-card').addEventListener('click', (ev) => {
@@ -217,7 +271,7 @@ $('#sleep-card').addEventListener('click', (ev) => {
   const k = SLEEP.find((x) => x.id === b.closest('[data-sleep]').dataset.sleep);
   const e = getEntry(currentDate, true); e.sleep = e.sleep || { night: null, nap: null };
   const cur = e.sleep[k.id], d = Number(b.dataset.d);
-  if (cur == null) e.sleep[k.id] = d > 0 ? k.start : null;
+  if (cur == null) e.sleep[k.id] = d > 0 ? k.start : k.count ? 0 : null; // − on an empty counter = "0 times"
   else {
     const v = cur + d * k.step;
     e.sleep[k.id] = v < 0 ? null : Math.min(k.max, v); // going below 0 clears it
@@ -227,7 +281,7 @@ $('#sleep-card').addEventListener('click', (ev) => {
 
 /* ---------- Medication (log) ---------- */
 const nowTime = () => { const d = new Date(); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
-const doseLabel = (m) => [m.dose, m.unit].filter(Boolean).join(' ');
+const doseLabel = (m) => (m.dose ? [m.dose, m.unit].filter(Boolean).join(' ') : '');
 function logDose(med) {
   const e = getEntry(currentDate, true);
   e.meds = e.meds || [];
@@ -244,7 +298,7 @@ function renderMedsCard(entry) {
     ${taken.length ? taken.map((t) => `<div class="intake" data-intake="${t.id}">
         <span>${esc(t.name)}</span>
         <input value="${esc(t.dose)}" data-f="dose" inputmode="decimal" aria-label="Dose" placeholder="dose">
-        <input type="time" value="${esc(t.time)}" data-f="time" aria-label="Time">
+        <input class="t24" inputmode="numeric" maxlength="5" placeholder="hh:mm" autocomplete="off" value="${esc(t.time)}" data-f="time" aria-label="Time">
         <button class="x" data-rm aria-label="Remove">✕</button></div>`).join('')
       : '<div class="empty-sm">Nothing logged. Tap a medication above when you take it.</div>'}`;
 }
@@ -262,12 +316,16 @@ $('#meds-card').addEventListener('change', (ev) => {
   const f = ev.target.dataset.f; if (!f) return;
   const id = ev.target.closest('[data-intake]').dataset.intake;
   const t = getEntry(currentDate).meds.find((x) => x.id === id);
+  if (ev.target.classList.contains('bad')) return;
   t[f] = ev.target.value.trim();
   if (f === 'time') getEntry(currentDate).meds.sort((a, b) => (a.time || '99').localeCompare(b.time || '99'));
   save();
 });
 
 /* ---------- Exercises (log) ---------- */
+const isWalkEx = (x) => /\bwalk(ing)?\b|\bwandel(en)?\b/i.test(x.name || '');
+const exStatus = (x) => (x.active === false ? 'retired' : x.paused ? 'paused' : 'active');
+const WALK_EX_KMH_PACE = 'slow'; // 3 km/h
 // date range of the day / week (Mon–Sun) / month that contains `date`
 function periodRange(per, date) {
   if (per === 'week') { const dow = (fromISO(date).getDay() + 6) % 7; const s = addDays(date, -dow); return [s, addDays(s, 6)]; }
@@ -289,11 +347,17 @@ function renderExCard(entry) {
     ${list.length ? list.map((x) => {
       const n = done[x.id] || 0; const target = Number(x.target) || 1;
       const per = x.period || 'day';
+      if (x.paused) {
+        return `<div class="ex-row paused" data-ex="${x.id}">
+          <div class="info"><b>${esc(x.name)}</b><div class="muted">⏸ Paused${n ? ` · done ${n}× today` : ''}</div></div>
+          <button class="resume" data-resume aria-label="Resume ${esc(x.name)}">▶ Resume</button>
+        </div>`;
+      }
       const inPeriod = per === 'day' ? n : periodCount(x.id, per, currentDate);
       const freq = x.target ? `${x.target}× per ${per}` : '';
       const status = per !== 'day' && x.target ? `<div class="small ${inPeriod >= target ? 'ok' : 'muted'}">this ${per}: ${inPeriod}/${x.target}${inPeriod >= target ? ' ✓' : ''}</div>` : '';
       return `<div class="ex-row ${inPeriod >= target ? 'done' : ''}" data-ex="${x.id}">
-        <div class="info"><b>${esc(x.name)}</b><div class="muted">${esc(x.detail || '')}${freq ? `${x.detail ? ' · ' : ''}${freq}` : ''}</div>${status}</div>
+        <div class="info"><b>${esc(x.name)}</b><div class="muted">${esc(x.detail || '')}${freq ? `${x.detail ? ' · ' : ''}${freq}` : ''}${isWalkEx(x) ? ` · 👟 ${Number(x.minutes) || 15} min walk` : ''}</div>${status}</div>
         <div class="counter"><button data-d="-1" aria-label="Less">−</button><span>${n}${x.target && per === 'day' ? '/' + x.target : ''}</span><button data-d="1" aria-label="More">+</button></div>
       </div>`;
     }).join('') : '<div class="empty-sm">Add the exercises your physio gave you, then tap + each time you do a session.</div>'}
@@ -302,10 +366,25 @@ function renderExCard(entry) {
 $('#ex-card').addEventListener('click', (ev) => {
   const b = ev.target.closest('button'); if (!b) return;
   if ('newex' in b.dataset) return openEx(null);
+  const id = b.closest('[data-ex]')?.dataset.ex;
+  const x = data.exercises.find((y) => y.id === id);
+  if ('resume' in b.dataset) { x.paused = false; save(); return renderLog(); }
   if (!b.dataset.d) return;
-  const id = b.closest('[data-ex]').dataset.ex;
   const e = getEntry(currentDate, true); e.exercises = e.exercises || {};
-  e.exercises[id] = Math.max(0, (e.exercises[id] || 0) + Number(b.dataset.d));
+  const before = e.exercises[id] || 0;
+  e.exercises[id] = Math.max(0, before + Number(b.dataset.d));
+  // a "walk"/"walking" exercise is also logged as a walk at 3 km/h
+  if (x && isWalkEx(x) && e.exercises[id] !== before) {
+    e.walks = e.walks || [];
+    if (e.exercises[id] > before) {
+      const min = Number(x.minutes) || 15;
+      e.walks.push({ id: uid(), min, pace: WALK_EX_KMH_PACE, fromEx: id });
+      toast(`👟 Also logged as a ${min} min walk (${fmtKm(min / 60 * 3)})`);
+    } else {
+      const i = e.walks.map((w) => w.fromEx).lastIndexOf(id);
+      if (i >= 0) e.walks.splice(i, 1);
+    }
+  }
   pruneEntry(currentDate); save(); renderLog();
 });
 $('#ex-card').addEventListener('input', (ev) => {
@@ -317,15 +396,17 @@ $('#ex-card').addEventListener('input', (ev) => {
 /* ---------- Symptoms (log) ---------- */
 function renderSymCard(entry) {
   const on = new Set(entry.symptoms || []);
+  // your list, plus anything logged on this day that you've since removed from the list
+  const list = [...data.symptomList, ...(entry.symptoms || []).filter((x) => !data.symptomList.includes(x))];
   $('#sym-card').innerHTML = `<div class="slot-head"><h3>⚡ Other symptoms</h3></div>
-    <div class="chips">${SYMPTOMS.map((sy) => `<button class="chip ${on.has(sy) ? 'on' : ''}" data-sym="${esc(sy)}">${esc(sy)}</button>`).join('')}</div>
+    <div class="chips">${list.map((sy) => `<button class="chip ${on.has(sy) ? 'on' : ''}" data-sym="${esc(sy)}">${esc(sy)}</button>`).join('')}</div>
     <textarea rows="2" placeholder="Describe: where (e.g. right foot, outer calf), when, how long…" data-symnote>${esc(entry.symptomNote || '')}</textarea>`;
 }
 $('#sym-card').addEventListener('click', (ev) => {
   const b = ev.target.closest('[data-sym]'); if (!b) return;
   const e = getEntry(currentDate, true); const set = new Set(e.symptoms || []);
   set.has(b.dataset.sym) ? set.delete(b.dataset.sym) : set.add(b.dataset.sym);
-  e.symptoms = SYMPTOMS.filter((x) => set.has(x));
+  e.symptoms = [...data.symptomList.filter((x) => set.has(x)), ...[...set].filter((x) => !data.symptomList.includes(x))];
   pruneEntry(currentDate); save(); renderLog();
 });
 $('#sym-card').addEventListener('input', (ev) => {
@@ -457,23 +538,24 @@ function openEx(id) {
   exForm.reset();
   $('#ex-dialog-title').textContent = id ? 'Edit exercise' : 'New home exercise';
   $('#ex-delete').style.display = id ? '' : 'none';
-  for (const k of ['name', 'detail', 'target', 'notes']) exForm.elements[k].value = x[k] || '';
+  for (const k of ['name', 'detail', 'target', 'notes', 'minutes']) exForm.elements[k].value = x[k] || '';
   exForm.elements.period.value = x.period || 'day';
-  exForm.elements.active.checked = x.active !== false;
+  exForm.elements.status.value = id ? exStatus(x) : 'active';
   exDlg.returnValue = '';
   exDlg.showModal();
 }
 exDlg.addEventListener('close', () => {
   if (exDlg.returnValue !== 'save') return;
   const f = exForm.elements;
-  const rec = { id: editingEx || uid(), name: f.name.value.trim(), detail: f.detail.value.trim(), target: f.target.value ? Number(f.target.value) : '', period: f.period.value, notes: f.notes.value.trim(), active: f.active.checked };
+  const rec = { id: editingEx || uid(), name: f.name.value.trim(), detail: f.detail.value.trim(), target: f.target.value ? Number(f.target.value) : '', period: f.period.value,
+    minutes: f.minutes.value ? Number(f.minutes.value) : '', notes: f.notes.value.trim(), active: f.status.value !== 'retired', paused: f.status.value === 'paused' };
   if (!rec.name) return;
   const i = data.exercises.findIndex((x) => x.id === rec.id);
   if (i >= 0) data.exercises[i] = rec; else data.exercises.push(rec);
   save(); refreshActive();
 });
 $('#ex-delete').addEventListener('click', () => {
-  if (!confirm('Delete this exercise and its logged sessions? (Tip: untick "Currently doing" to keep the history.)')) return;
+  if (!confirm('Delete this exercise and its logged sessions? (Tip: set the status to Retired to keep the history.)')) return;
   data.exercises = data.exercises.filter((x) => x.id !== editingEx);
   for (const d of Object.keys(data.entries)) {
     const e = data.entries[d];
@@ -487,12 +569,50 @@ function renderManageLists() {
   $('#med-list').innerHTML = data.meds.length ? [...data.meds].sort(sortActive).map((m) => `<div class="list-item ${m.active === false ? 'inactive' : ''}" data-id="${m.id}">
       <div><b>${esc(m.name)}</b> ${esc(doseLabel(m))}<div class="muted">${esc(m.schedule || '')}${m.active === false ? ' (stopped)' : ''}</div></div><span class="muted">Edit ›</span></div>`).join('')
     : '<div class="empty-sm">No medications yet.</div>';
-  $('#ex-list').innerHTML = data.exercises.length ? [...data.exercises].sort(sortActive).map((x) => `<div class="list-item ${x.active === false ? 'inactive' : ''}" data-id="${x.id}">
-      <div><b>${esc(x.name)}</b> <span class="muted">${esc(x.detail || '')}${x.target ? ' · ' + x.target + '×/' + (x.period || 'day') : ''}</span><div class="muted">${esc(x.notes || '')}${x.active === false ? ' (retired)' : ''}</div></div><span class="muted">Edit ›</span></div>`).join('')
+  // exercises keep your own order (retired ones listed last)
+  const exs = [...data.exercises.filter((x) => x.active !== false), ...data.exercises.filter((x) => x.active === false)];
+  $('#ex-list').innerHTML = exs.length ? exs.map((x) => `<div class="list-item order-item ${x.active === false ? 'inactive' : ''} ${x.paused ? 'is-paused' : ''}" data-id="${x.id}">
+      <div class="li-main"><b>${esc(x.name)}</b> <span class="muted">${esc(x.detail || '')}${x.target ? ' · ' + x.target + '×/' + (x.period || 'day') : ''}</span><div class="muted">${x.paused ? '⏸ paused · ' : ''}${esc(x.notes || '')}${x.active === false ? ' (retired)' : ''}</div></div>
+      ${x.active !== false ? `<span class="li-btns"><button data-move="-1" aria-label="Move up">↑</button><button data-move="1" aria-label="Move down">↓</button><button data-pause aria-label="${x.paused ? 'Resume' : 'Pause'}">${x.paused ? '▶' : '⏸'}</button></span>` : '<span class="muted">Edit ›</span>'}</div>`).join('')
     : '<div class="empty-sm">No exercises yet.</div>';
+  renderSymList();
 }
 $('#med-list').addEventListener('click', (ev) => { const r = ev.target.closest('[data-id]'); if (r) openMed(r.dataset.id); });
-$('#ex-list').addEventListener('click', (ev) => { const r = ev.target.closest('[data-id]'); if (r) openEx(r.dataset.id); });
+$('#ex-list').addEventListener('click', (ev) => {
+  const r = ev.target.closest('[data-id]'); if (!r) return;
+  const b = ev.target.closest('button');
+  const i = data.exercises.findIndex((x) => x.id === r.dataset.id);
+  if (b?.dataset.move) {
+    // swap with the nearest active exercise above/below
+    const dir = Number(b.dataset.move);
+    let j = i + dir;
+    while (j >= 0 && j < data.exercises.length && data.exercises[j].active === false) j += dir;
+    if (j < 0 || j >= data.exercises.length) return;
+    [data.exercises[i], data.exercises[j]] = [data.exercises[j], data.exercises[i]];
+    save(); return renderManageLists();
+  }
+  if (b && 'pause' in b.dataset) { data.exercises[i].paused = !data.exercises[i].paused; save(); return renderManageLists(); }
+  openEx(r.dataset.id);
+});
+function renderSymList() {
+  $('#sym-list').innerHTML = data.symptomList.map((s, i) => `<div class="list-item order-item" data-i="${i}">
+      <div class="li-main">${esc(s)}</div>
+      <span class="li-btns"><button data-move="-1" aria-label="Move up">↑</button><button data-move="1" aria-label="Move down">↓</button><button data-rm aria-label="Remove ${esc(s)}">✕</button></span></div>`).join('')
+    || '<div class="empty-sm">No symptoms in your list.</div>';
+}
+$('#sym-list').addEventListener('click', (ev) => {
+  const b = ev.target.closest('button'); const r = ev.target.closest('[data-i]'); if (!b || !r) return;
+  const i = Number(r.dataset.i), L = data.symptomList;
+  if (b.dataset.move) { const j = i + Number(b.dataset.move); if (j < 0 || j >= L.length) return; [L[i], L[j]] = [L[j], L[i]]; }
+  else if ('rm' in b.dataset) { if (!confirm(`Remove "${L[i]}" from your list? Days you already logged it are kept.`)) return; L.splice(i, 1); }
+  save(); renderSymList();
+});
+$('#sym-add').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  const inp = $('#sym-new'); const v = inp.value.trim();
+  if (v && !data.symptomList.includes(v)) { data.symptomList.push(v); save(); renderSymList(); }
+  inp.value = '';
+});
 $('#add-med').addEventListener('click', () => openMed(null));
 $('#add-ex').addEventListener('click', () => openEx(null));
 
@@ -505,17 +625,25 @@ $('#slots').addEventListener('click', (ev) => {
     openSlots.has(slot) ? openSlots.delete(slot) : openSlots.add(slot);
     return renderLog();
   }
+  if (btn.dataset.reach != null) {
+    const leg = btn.closest('.reach').dataset.leg, v = Number(btn.dataset.reach);
+    const s = getSlot(currentDate, slot, true); s.reach = s.reach || {};
+    s.reach[leg] = s.reach[leg] === v ? null : v;
+    pruneEntry(currentDate); save(); return renderLog();
+  }
   const wasComplete = slotComplete(currentDate, slot), dayBefore = SLOTS.every((x) => slotComplete(currentDate, x.id));
   if (btn.dataset.copy) {
     const src = getSlot(currentDate, btn.dataset.copy);
     if (!src || AREAS.every((a) => src[a.id] == null)) return;
     const dst = getSlot(currentDate, slot, true);
     AREAS.forEach((a) => (dst[a.id] = src[a.id]));
+    if (src.reach) dst.reach = { ...src.reach };
   } else if (btn.dataset.v != null) {
     const area = btn.closest('.scale').dataset.area;
     const v = Number(btn.dataset.v);
     const s = getSlot(currentDate, slot, true);
     s[area] = s[area] === v ? null : v; // tap again to clear
+    if (LEGS.includes(area) && s[area] === 0 && s.reach?.[area] == null) { s.reach = s.reach || {}; s.reach[area] = 0; } // 0 pain = no radiating pain
   } else return;
   pruneEntry(currentDate);
   save();
@@ -537,8 +665,33 @@ $('#day-note').addEventListener('input', (ev) => {
 dateInput.addEventListener('change', () => { if (dateInput.value) { currentDate = dateInput.value > todayISO() ? todayISO() : dateInput.value; renderLog(); } });
 dateInput.addEventListener('click', () => { try { dateInput.showPicker(); } catch (e) { /* older browsers open it themselves */ } });
 $('#jump-today').addEventListener('click', () => { currentDate = todayISO(); renderLog(); });
-$('#prev-day').addEventListener('click', () => { currentDate = addDays(currentDate, -1); renderLog(); });
-$('#next-day').addEventListener('click', () => { if (currentDate < todayISO()) { currentDate = addDays(currentDate, 1); renderLog(); } });
+
+// Swipe right = previous day, swipe left = next day
+function goDay(n) {
+  const next = addDays(currentDate, n);
+  const v = $('#view-log');
+  if (next > todayISO()) { v.animate?.([{ transform: 'translateX(0)' }, { transform: 'translateX(-14px)' }, { transform: 'translateX(0)' }], { duration: 220 }); return; }
+  currentDate = next;
+  renderLog();
+  v.animate?.([{ transform: `translateX(${n < 0 ? -40 : 40}px)`, opacity: 0.2 }, { transform: 'none', opacity: 1 }], { duration: 200, easing: 'ease-out' });
+}
+(() => {
+  let sx = null, sy = 0, st = 0;
+  const v = $('#view-log');
+  v.addEventListener('touchstart', (e) => {
+    if (e.touches.length !== 1 || e.target.closest('input, textarea, select')) { sx = null; return; }
+    sx = e.touches[0].clientX; sy = e.touches[0].clientY; st = Date.now();
+  }, { passive: true });
+  v.addEventListener('touchend', (e) => {
+    if (sx == null) return;
+    const t = e.changedTouches[0], dx = t.clientX - sx, dy = t.clientY - sy;
+    sx = null;
+    if (Math.abs(dx) < 70 || Math.abs(dy) > Math.abs(dx) * 0.6 || Date.now() - st > 900) return;
+    goDay(dx > 0 ? -1 : 1);
+  }, { passive: true });
+})();
+$('#prev-day').addEventListener('click', () => goDay(-1));
+$('#next-day').addEventListener('click', () => goDay(1));
 
 /* ---------- Analytics ---------- */
 // value for one day + area according to metric ('avg' or a slot id)
@@ -597,6 +750,7 @@ function renderOverview() {
   renderChart(dates);
   renderStats(dates);
   renderSlotTable(dates);
+  renderReachOverview(dates);
   renderWalkOverview(dates);
   renderSleepOverview(dates);
   renderMedsOverview(dates);
@@ -605,12 +759,70 @@ function renderOverview() {
   renderHeatmap(dates);
 }
 
+// furthest / nearest point the pain reached on a day, per leg (null = not logged)
+function dayReach(d, leg) {
+  const vals = SLOTS.map((s) => data.entries[d]?.[s.id]?.reach?.[leg]).filter((v) => v != null);
+  return vals.length ? { max: Math.max(...vals), min: Math.min(...vals), last: vals[vals.length - 1] } : null;
+}
+function renderReachOverview(dates) {
+  const el = $('#ov-reach');
+  const any = dates.some((d) => LEGS.some((l) => dayReach(d, l)));
+  if (!any) { el.innerHTML = '<div class="empty-sm">Nothing logged yet. In each check-in, tap how far down each leg the pain reaches.</div>'; return; }
+  const W = Math.max(300, Math.round(el.clientWidth || 640)), H = 200, L = 46, R = 10, T = 10, B = 22;
+  const iw = W - L - R, ih = H - T - B, n = dates.length;
+  const x = (i) => L + (n === 1 ? iw / 2 : (i / (n - 1)) * iw);
+  const y = (v) => T + (v / 7) * ih; // None at the top, Toes at the bottom, like a leg
+  const colors = { right: 'var(--right)', left: 'var(--left)' };
+  let svg = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="How far down the pain reaches">`;
+  REACH.forEach((r) => { svg += `<line x1="${L}" x2="${W - R}" y1="${y(r.v)}" y2="${y(r.v)}" stroke="var(--line)"/><text x="${L - 6}" y="${y(r.v) + 4}" text-anchor="end" font-size="10" fill="var(--muted)">${r.short}</text>`; });
+  svg += `<line x1="${L}" x2="${W - R}" y1="${y(3)}" y2="${y(3)}" stroke="var(--muted)" stroke-dasharray="4 3" opacity=".6"/>`;
+  LEGS.forEach((leg, li) => {
+    let path = '', pen = false;
+    const off = li ? 1.5 : -1.5; // keep the two lines from hiding each other
+    dates.forEach((d, i) => {
+      const r = dayReach(d, leg);
+      if (!r) { pen = false; return; }
+      // a bar from nearest to furthest point that day = how much it came and went
+      if (r.max !== r.min) svg += `<line x1="${x(i) + off}" x2="${x(i) + off}" y1="${y(r.min)}" y2="${y(r.max)}" stroke="${colors[leg]}" stroke-width="3" opacity=".14" stroke-linecap="round"/>`;
+      path += `${pen ? 'L' : 'M'}${(x(i) + off).toFixed(1)},${y(r.max).toFixed(1)} `; pen = true;
+      if (n <= 45) svg += `<circle cx="${x(i) + off}" cy="${y(r.max)}" r="3" fill="${colors[leg]}"><title>${leg === 'right' ? 'Right' : 'Left'} leg ${fmtDate(d)}: down to ${REACH[r.max].name}${r.min !== r.max ? `, eased to ${REACH[r.min].name}` : ''}</title></circle>`;
+    });
+    svg += `<path d="${path}" fill="none" stroke="${colors[leg]}" stroke-width="2.2" stroke-linejoin="round"/>`;
+  });
+  svg += '</svg>';
+  // stats per leg: this period vs the previous one
+  const prev = rangeDates(addDays(dates[0], -n), addDays(dates[0], -1));
+  const stat = (ds, leg) => {
+    const rs = ds.map((d) => dayReach(d, leg)).filter(Boolean);
+    return { days: rs.length, below: rs.filter((r) => r.max > 3).length, cleared: rs.filter((r) => r.max > 0 && r.min === 0).length,
+      none: rs.filter((r) => r.max === 0).length, avg: mean(rs.map((r) => r.max)) };
+  };
+  const rows = LEGS.map((leg) => {
+    const s = stat(dates, leg), p = stat(prev, leg);
+    if (!s.days) return '';
+    const typical = REACH[Math.round(s.avg)].name.toLowerCase();
+    let trend = '';
+    if (p.days >= 3 && s.days >= 3) {
+      const diff = s.avg - p.avg;
+      trend = Math.abs(diff) < 0.3 ? '<span class="muted">about the same as the period before</span>'
+        : diff < 0 ? '<span class="d better">▲ retreating up the leg compared with the period before</span>'
+        : '<span class="d worse">▼ reaching further down than the period before</span>';
+    }
+    return `<div class="ov-row"><div class="top"><b style="color:${colors[leg]}">${leg === 'right' ? 'Right' : 'Left'} leg</b><span class="muted small">usually down to ${typical}</span></div>
+      <div class="small">Below the knee on <b>${s.below}</b> of ${s.days} days · gone at some point on <b>${s.cleared}</b> days · no leg pain all day on <b>${s.none}</b> days</div>
+      <div class="small">${trend}</div></div>`;
+  }).join('');
+  el.innerHTML = `${svg}<div class="legend"><span><i style="background:var(--right)"></i>Right leg</span><span><i style="background:var(--left)"></i>Left leg</span><span class="muted">dot = furthest point that day · faint bar = it eased during the day · dashed = knee</span></div>${rows}
+    <p class="muted small">Pain moving back up towards your back (centralising) is generally seen as a good sign. Pain spreading further down, new numbness or weakness: tell your therapist or doctor.</p>`;
+}
+
 function renderSleepOverview(dates) {
   const sl = dates.map((d) => data.entries[d]?.sleep).filter(Boolean);
   const nights = sl.map((s) => s.night).filter((v) => v != null);
   const naps = sl.map((s) => s.nap).filter((v) => v != null);
   const woke = dates.filter((d) => data.entries[d]?.symptoms?.includes('Woke up due to sciatica pain')).length;
-  if (!nights.length && !naps.length && !woke) { $('#ov-sleep').innerHTML = '<div class="empty-sm">No sleep logged in this period.</div>'; return; }
+  const wakes = sl.map((s) => s.wakes).filter((v) => v != null);
+  if (!nights.length && !naps.length && !woke && !wakes.length) { $('#ov-sleep').innerHTML = '<div class="empty-sm">No sleep logged in this period.</div>'; return; }
   // pain on short vs long nights (needs a few nights of each)
   const painOf = (d) => mean(AREAS.map((a) => dayValue(d, a.id, 'avg')).filter((v) => v != null));
   const short = [], long = [];
@@ -620,6 +832,7 @@ function renderSleepOverview(dates) {
   $('#ov-sleep').innerHTML = `<div class="stats">
       <div class="stat"><div class="k">Avg night</div><div class="n">${fmtHours(mean(nights))}</div><div class="k">${nights.length} nights logged</div></div>
       <div class="stat"><div class="k">Avg naps</div><div class="n">${fmtHours(mean(naps))}</div><div class="k">${naps.filter(Boolean).length} days with naps</div></div>
+      <div class="stat"><div class="k">Woke up</div><div class="n">${wakes.length ? mean(wakes).toFixed(1) + '×' : '–'}</div><div class="k">per night${wakes.length ? ` · ${wakes.filter((v) => v === 0).length} unbroken nights` : ''}</div></div>
       <div class="stat"><div class="k">Woken by pain</div><div class="n">${woke}</div><div class="k">of ${dates.length} nights</div></div>
     </div>${cmp}`;
 }
@@ -652,10 +865,10 @@ function renderExOverview(dates) {
     const target = Number(x.target) || 0;
     const per = x.period || 'day';
     const expected = target * n / PERIOD_DAYS[per];
-    const pct = target ? Math.min(100, (sessions / expected) * 100) : (days / n) * 100;
+    const pct = target && !x.paused ? Math.min(100, (sessions / expected) * 100) : (days / n) * 100;
     return `<div class="ov-row">
       <div class="top"><b>${esc(x.name)}</b><span class="muted">${days} of ${n} days</span></div>
-      <div class="muted small">${sessions} session${sessions === 1 ? '' : 's'}${target ? ` · ${Math.round(pct)}% of target (${target}×/${per})` : ''}</div>
+      <div class="muted small">${sessions} session${sessions === 1 ? '' : 's'}${x.paused ? ' · ⏸ paused' : target ? ` · ${Math.round(pct)}% of target (${target}×/${per})` : ''}</div>
       <div class="bar"><i style="width:${pct}%;background:var(--good)"></i></div></div>`;
   }).join('') : '<div class="empty-sm">No exercises set up yet. Add them in Settings or on the Log page.</div>';
 }
@@ -809,7 +1022,7 @@ function renderHeatmap(dates) {
   <div>Exercises</div><div class="hm-row" style="${cols}">${dates.map((d) => {
     const ex = data.entries[d]?.exercises || {};
     const sessions = Object.values(ex).reduce((a, b) => a + b, 0);
-    const target = data.exercises.filter((x) => x.active !== false && (x.period || 'day') === 'day').reduce((a, x) => a + (Number(x.target) || 1), 0) || 1;
+    const target = data.exercises.filter((x) => x.active !== false && !x.paused && (x.period || 'day') === 'day').reduce((a, x) => a + (Number(x.target) || 1), 0) || 1;
     const r = Math.min(1, sessions / target);
     return `<div class="hm-cell" title="${fmtDate(d)}: ${sessions} exercise session(s)" style="${sessions ? `background:color-mix(in srgb, var(--good) ${30 + r * 70}%, var(--line))` : ''}"></div>`;
   }).join('')}</div>
@@ -875,6 +1088,14 @@ $('#appt-tx').addEventListener('click', (ev) => {
   apptTx.has(b.dataset.tx) ? apptTx.delete(b.dataset.tx) : apptTx.add(b.dataset.tx);
   renderTxChips();
 });
+// the provider you saw last time for this type of appointment
+function lastProviderFor(type, excludeId) {
+  const hit = data.appointments
+    .filter((a) => a.type === type && a.provider && a.id !== excludeId)
+    .sort((a, b) => (b.date + (b.time || '')).localeCompare(a.date + (a.time || '')))[0];
+  return hit ? hit.provider : '';
+}
+let providerTouched = false;
 const dlg = $('#appt-dialog');
 const form = $('#appt-form');
 let editingId = null;
@@ -884,8 +1105,11 @@ function openAppt(id, date) {
   form.reset();
   $('#appt-dialog-title').textContent = a ? 'Edit appointment' : 'New appointment';
   $('#appt-delete').style.display = a ? '' : 'none';
-  const last = data.appointments[data.appointments.length - 1];
-  const vals = a || { date: date || todayISO(), type: last?.type || 'Physiotherapy', provider: last?.provider || '' };
+  const last = [...data.appointments].sort((x, y) => (y.date + (y.time || '')).localeCompare(x.date + (x.time || '')))[0];
+  const type = last?.type || 'Physiotherapy';
+  const vals = a || { date: date || todayISO(), type, provider: lastProviderFor(type) };
+  providerTouched = false;
+  $('#providers').innerHTML = [...new Set(data.appointments.map((x) => x.provider).filter(Boolean))].map((p) => `<option value="${esc(p)}">`).join('');
   for (const k of ['date', 'time', 'type', 'provider', 'treatment', 'homework', 'notes']) {
     if (form.elements[k]) form.elements[k].value = vals[k] || '';
   }
@@ -895,12 +1119,17 @@ function openAppt(id, date) {
   dlg.showModal();
 }
 $('#add-appt').addEventListener('click', () => openAppt(null));
+form.elements.provider.addEventListener('input', () => { providerTouched = true; });
+form.elements.type.addEventListener('change', () => {
+  // switch to the provider from last time for this type, unless you typed one yourself
+  if (!providerTouched) form.elements.provider.value = lastProviderFor(form.elements.type.value, editingId);
+});
 dlg.addEventListener('close', () => {
   if (dlg.returnValue !== 'save') return;
   const f = form.elements;
   const rec = {
     id: editingId || uid(),
-    date: f.date.value, time: f.time.value, type: f.type.value,
+    date: f.date.value, time: normTime(f.time.value) || '', type: f.type.value,
     provider: f.provider.value.trim(), treatment: f.treatment.value.trim(),
     homework: f.homework.value.trim(), notes: f.notes.value.trim(),
     treatments: TREATMENTS.filter((t) => apptTx.has(t)),
@@ -936,7 +1165,7 @@ $('#export-json').addEventListener('click', () =>
   download(`nombril-backup-${todayISO()}.json`, JSON.stringify(data, null, 2), 'application/json'));
 $('#export-csv').addEventListener('click', () => {
   const q = (s) => `"${String(s ?? '').replace(/"/g, '""')}"`;
-  const lines = ['date,time_of_day,right_leg,left_leg,lower_back,slot_note,day_note,appointments,medication,exercises,exercise_note,symptoms,symptom_note,sleep_night_h,naps_h,walk_minutes,walk_km,walks_stopped_by_pain'];
+  const lines = ['date,time_of_day,right_leg,left_leg,lower_back,slot_note,day_note,appointments,medication,exercises,exercise_note,symptoms,symptom_note,sleep_night_h,naps_h,walk_minutes,walk_km,walks_stopped_by_pain,right_leg_reaches,left_leg_reaches,times_woken'];
   const exName = (id) => data.exercises.find((x) => x.id === id)?.name || id;
   Object.keys(data.entries).sort().forEach((d) => {
     const e = data.entries[d];
@@ -946,7 +1175,8 @@ $('#export-csv').addEventListener('click', () => {
       const meds = (e.meds || []).map((t) => `${t.time ? t.time + ' ' : ''}${t.name} ${[t.dose, t.unit].filter(Boolean).join(' ')}`.trim()).join(' | ');
       const ex = Object.entries(e.exercises || {}).map(([id, c]) => `${exName(id)} x${c}`).join(' | ');
       lines.push([d, s.id, v.right ?? '', v.left ?? '', v.back ?? '', q(v.note), q(e.note), q(appts), q(meds), q(ex), q(e.exNote), q((e.symptoms || []).join(' | ')), q(e.symptomNote), e.sleep?.night ?? '', e.sleep?.nap ?? '',
-        (e.walks || []).reduce((a, w) => a + w.min, 0) || '', (e.walks || []).length ? (e.walks.reduce((a, w) => a + walkKm(w), 0)).toFixed(2) : '', (e.walks || []).filter((w) => w.stopped).length || ''].join(','));
+        (e.walks || []).reduce((a, w) => a + w.min, 0) || '', (e.walks || []).length ? (e.walks.reduce((a, w) => a + walkKm(w), 0)).toFixed(2) : '', (e.walks || []).filter((w) => w.stopped).length || '',
+        v.reach?.right != null ? REACH[v.reach.right].name : '', v.reach?.left != null ? REACH[v.reach.left].name : '', e.sleep?.wakes ?? ''].join(','));
     });
   });
   download(`pain-log-${todayISO()}.csv`, lines.join('\n'), 'text/csv');
@@ -993,6 +1223,7 @@ function loadReminderTimes() {
     const el = $(`#rem-${s.id}`);
     if (t[s.id]) el.value = t[s.id];
     el.addEventListener('change', () => {
+      if (el.classList.contains('bad')) return;
       const cur = loadReminderTimes(); cur[s.id] = el.value;
       try { localStorage.setItem(REM_KEY, JSON.stringify(cur)); } catch (e) { /* ignore */ }
     });
@@ -1004,7 +1235,7 @@ function buildICS() {
   const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+/, '');
   const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Nombril//EN', 'CALSCALE:GREGORIAN', 'METHOD:PUBLISH'];
   for (const s of SLOTS) {
-    const t = ($(`#rem-${s.id}`).value || '08:00').replace(':', '');
+    const t = (normTime($(`#rem-${s.id}`).value) || { morning: '08:00', afternoon: '14:00', evening: '21:00' }[s.id]).replace(':', '');
     lines.push('BEGIN:VEVENT',
       `UID:nombril-${s.id}-${start}@local`, `DTSTAMP:${stamp}`,
       `DTSTART:${start}T${t}00`, 'DURATION:PT5M', 'RRULE:FREQ=DAILY',

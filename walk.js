@@ -112,7 +112,7 @@ function renderWalkCard(entry) {
   const total = walks.reduce((a, w) => a + walkKm(w), 0), mins = walks.reduce((a, w) => a + (Number(w.min) || 0), 0);
   $('#walk-card').innerHTML = `<div class="slot-head"><h3>🚶 Walks</h3><span class="hint">${walks.length ? `${mins} min · ${fmtKm(total)}` : ''}</span></div>
     ${walks.map((w) => `<div class="walk-row" data-walk="${w.id}">
-      <span>👟 <b>${w.min} min</b> · ${fmtKm(walkKm(w))}${w.km == null || w.km === '' ? ` <span class="muted small">(${(PACES.find((p) => p.id === w.pace) || PACES[1]).name.toLowerCase()} pace)</span>` : ''}${w.stopped ? ' <span class="tag-warn">stopped by pain</span>' : ''}${w.note ? `<br><span class="muted small">${esc(w.note)}</span>` : ''}</span>
+      <span>👟 <b>${w.min} min</b> · ${fmtKm(walkKm(w))}${w.km == null || w.km === '' ? ` <span class="muted small">(${(PACES.find((p) => p.id === w.pace) || PACES[1]).name.toLowerCase()} pace)</span>` : ''}${w.fromEx ? ' <span class="tx-tag">from exercise</span>' : ''}${w.stopped ? ' <span class="tag-warn">stopped by pain</span>' : ''}${w.note ? `<br><span class="muted small">${esc(w.note)}</span>` : ''}</span>
       <button class="x" data-rmwalk aria-label="Remove walk">✕</button></div>`).join('')}
     <button class="wide add-walk" data-addwalk>+ Log a walk</button>`;
 }
@@ -121,7 +121,9 @@ $('#walk-card').addEventListener('click', (ev) => {
   if ('addwalk' in b.dataset) return openWalk();
   if ('rmwalk' in b.dataset) {
     const e = getEntry(currentDate); const id = b.closest('[data-walk]').dataset.walk;
-    e.walks = e.walks.filter((w) => w.id !== id);
+    const w = e.walks.find((x) => x.id === id);
+    if (w?.fromEx && e.exercises?.[w.fromEx]) e.exercises[w.fromEx] -= 1;
+    e.walks = e.walks.filter((x) => x.id !== id);
     pruneEntry(currentDate); save(); renderLog();
   }
 });
