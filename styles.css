@@ -336,3 +336,23 @@ dialog label.check input { width: auto; margin: 0; }
 .freq { display: grid; grid-template-columns: 80px auto 1fr; gap: 8px; align-items: center; }
 .freq span { color: var(--muted); }
 .ex-row .ok { color: var(--good); font-weight: 600; }
+
+/* ---------- v11 ---------- */
+input.t24 { font-variant-numeric: tabular-nums; }
+input.t24.bad { border-color: var(--danger); }
+.reach { display: grid; grid-template-columns: auto repeat(8, 1fr); gap: 3px; align-items: center; margin-top: 6px; }
+.reach-l { font-size: .72rem; color: var(--muted); padding-right: 4px; white-space: nowrap; }
+.reach button { padding: 6px 0; font-size: .68rem; border-radius: 7px; background: var(--card2); min-width: 0; }
+.reach button.sel { background: var(--rc); color: #1a1324; font-weight: 700; border-color: transparent; }
+.order-item { cursor: pointer; }
+.li-main { flex: 1; min-width: 0; }
+.li-btns { display: flex; gap: 4px; flex-shrink: 0; }
+.li-btns button { padding: 6px 10px; font-size: .9rem; }
+.list-item.is-paused .li-main { opacity: .6; }
+.ex-row.paused .info { opacity: .55; }
+.ex-row .resume { font-size: .85rem; padding: 6px 10px; color: var(--accent); border-color: var(--accent); background: transparent; }
+.add-row { display: flex; gap: 6px; margin-top: 10px; }
+.add-row input { flex: 1; }
+#ov-reach svg { width: 100%; height: auto; display: block; }
+#view-log { touch-action: pan-y; }
+.stats { grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); }
